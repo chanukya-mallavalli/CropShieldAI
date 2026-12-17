@@ -3,8 +3,12 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "rewrites": [
     {
-      "source": "/:path*",
-      "destination": "https://cropshieldai-1.onrender.com/:path*"
+      "source": "/",
+      "destination": "https://cropshieldai-1.onrender.com/"
+    },
+    {
+      "source": "/:match*",
+      "destination": "https://cropshieldai-1.onrender.com/:match*"
     }
   ]
 }
