@@ -2,10 +2,24 @@ from flask import Flask, render_template, request, jsonify, send_from_directory
 from werkzeug.utils import secure_filename
 from pathlib import Path
 from datetime import datetime
+from dotenv import load_dotenv
+from google import genai
+import os
 import random
 import math
 from PIL import Image
+# Load environment variables
+load_dotenv()
 
+# Gemini API configuration
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+gemini_client = (
+    genai.Client(api_key=GEMINI_API_KEY)
+    if GEMINI_API_KEY else None
+)
+
+GEMINI_MODEL = "gemini-3.8-flash"
 BASE = Path(__file__).resolve().parent
 MODEL_PATH = BASE / 'models' / 'disease_ensemble.joblib'
 UPLOADS = BASE / 'static' / 'uploads'
@@ -171,6 +185,70 @@ def gate():
         state = 'OPEN' if random.random() > 0.5 else 'CLOSED'
     return jsonify({'state': state, 'message': f'Gate command accepted: {state}', 'timestamp': datetime.now().isoformat(timespec='seconds')})
 
+
+@app.route('/api/chat', methods=['POST'])
+def chat():
+    if not gemini_client:
+        return jsonify({
+            'error': 'Gemini API key is not configured.'
+        }), 500
+
+    payload = request.get_json(silent=True) or {}
+    message = str(payload.get('message', '')).strip()
+
+    if not message:
+        return jsonify({
+            'error': 'Please enter a message.'
+        }), 400
+
+    if len(message) > 4000:
+        return jsonify({
+            'error': 'Message is too long. Maximum 4000 characters.'
+        }), 400
+
+    prompt = f"""
+    You are CropShield AI, a friendly agricultural assistant.
+
+    Your responsibilities:
+    1. Help farmers understand crop diseases.
+    2. Explain possible causes of yellow or damaged leaves.
+    3. Provide guidance about soil moisture and irrigation.
+    4. Explain crop health and thermal stress.
+    5. Give practical agricultural recommendations.
+
+    Important rules:
+    - Use simple language.
+    - Do not invent sensor readings or crop analysis results.
+    - Do not claim a disease is confirmed without sufficient evidence.
+    - Recommend consulting an agricultural expert when necessary.
+    - Keep answers clear and helpful.
+
+    Farmer's question:
+    {message}
+    """
+
+    try:
+        response = gemini_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt
+        )
+
+        answer = response.text
+
+        if not answer:
+            raise ValueError("Gemini returned an empty response.")
+
+        return jsonify({
+            'reply': answer,
+            'provider': 'Google Gemini'
+        })
+
+    except Exception as e:
+        app.logger.exception("Gemini chatbot error")
+
+        return jsonify({
+            'error': 'Unable to generate a response. Please try again.'
+        }), 500
 
 @app.route('/health')
 def health():
