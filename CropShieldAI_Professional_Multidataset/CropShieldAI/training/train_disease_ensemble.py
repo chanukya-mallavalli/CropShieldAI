@@ -1,70 +1,258 @@
-"""Train a presentation-friendly multi-disease ensemble from PlantVillage.
 
-Downloads the public PlantVillage color dataset via Hugging Face.
-Default: 200 images/class, all 38 classes, using simple RGB features + three classifiers
-combined by hard voting. This is intentionally lightweight enough for a laptop CPU.
-"""
+"""Train a 38-class PlantVillage disease classifier using local images."""
+
 from pathlib import Path
-import argparse, json, numpy as np
+import argparse
+import json
+
+import numpy as np
 from PIL import Image
 
-BASE=Path(__file__).resolve().parents[1]
-OUT=BASE/'models/disease_ensemble.joblib'
+BASE = Path(__file__).resolve().parents[1]
+DATASET_DIR = BASE / "data" / "disease" / "plantvillage" / "raw" / "color"
+OUT = BASE / "models" / "disease_ensemble.joblib"
+SUMMARY = BASE / "data" / "disease" / "training_summary.json"
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
 
 def extract(img):
-    img=img.convert('RGB').resize((24,24))
-    x=np.asarray(img,dtype=np.float32)/255.0
-    # raw low-res RGB + channel statistics + color histograms
-    raw=x.reshape(-1)
-    stats=np.array([x[:,:,i].mean() for i in range(3)]+[x[:,:,i].std() for i in range(3)],dtype=np.float32)
-    hist=np.concatenate([np.histogram(x[:,:,i],bins=16,range=(0,1),density=True)[0] for i in range(3)]).astype(np.float32)
-    return np.concatenate([raw,stats,hist])
+    """Extract RGB, statistical and histogram features."""
+    img = img.convert("RGB").resize((24, 24))
+    x = np.asarray(img, dtype=np.float32) / 255.0
+
+    raw = x.reshape(-1)
+
+    stats = np.array(
+        [x[:, :, i].mean() for i in range(3)]
+        + [x[:, :, i].std() for i in range(3)],
+        dtype=np.float32
+    )
+
+    hist = np.concatenate([
+        np.histogram(
+            x[:, :, i],
+            bins=16,
+            range=(0, 1),
+            density=True
+        )[0]
+        for i in range(3)
+    ]).astype(np.float32)
+
+    return np.concatenate([raw, stats, hist])
 
 
 def main():
-    ap=argparse.ArgumentParser()
-    ap.add_argument('--per-class',type=int,default=200)
-    ap.add_argument('--seed',type=int,default=42)
-    args=ap.parse_args()
+    parser = argparse.ArgumentParser(
+        description="Train PlantVillage disease classifier"
+    )
+    parser.add_argument("--per-class", type=int, default=200)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    if args.per_class < 2:
+        raise SystemExit("--per-class must be at least 2.")
+
+    if not DATASET_DIR.exists():
+        raise SystemExit(f"Dataset folder not found: {DATASET_DIR}")
+
     try:
-        from datasets import load_dataset
-        from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier, VotingClassifier
+        from sklearn.ensemble import (
+            ExtraTreesClassifier,
+            RandomForestClassifier,
+            VotingClassifier
+        )
         from sklearn.linear_model import LogisticRegression
         from sklearn.model_selection import train_test_split
-        from sklearn.metrics import classification_report, accuracy_score
+        from sklearn.metrics import accuracy_score, classification_report
         import joblib
-    except ImportError as e:
-        raise SystemExit('Install requirements first: pip install -r requirements.txt') from e
+    except ImportError as error:
+        raise SystemExit(
+            "Install required packages using pip install -r requirements.txt"
+        ) from error
 
-    ds=load_dataset('mohanty/PlantVillage','color',split='train')
-    rng=np.random.default_rng(args.seed)
-    label_names=ds.features['label'].names
-    indices_by=[]
-    for label in range(len(label_names)):
-        idx=np.array([i for i,y in enumerate(ds['label']) if y==label])
-        rng.shuffle(idx)
-        indices_by.extend(idx[:args.per_class].tolist())
-    rng.shuffle(indices_by)
+    rng = np.random.default_rng(args.seed)
 
-    X=[]; y=[]
-    for k,i in enumerate(indices_by,1):
-        X.append(extract(ds[i]['image']))
-        y.append(ds[i]['label'])
-        if k%250==0: print(f'features: {k}/{len(indices_by)}')
-    X=np.vstack(X); y=np.array(y)
-    Xtr,Xte,ytr,yte=train_test_split(X,y,test_size=.2,random_state=args.seed,stratify=y)
-    estimators=[
-      ('lr',LogisticRegression(max_iter=1200,solver='liblinear',random_state=args.seed)),
-      ('rf',RandomForestClassifier(n_estimators=180,n_jobs=-1,random_state=args.seed)),
-      ('et',ExtraTreesClassifier(n_estimators=220,n_jobs=-1,random_state=args.seed))]
-    ens=VotingClassifier(estimators=estimators,voting='hard',n_jobs=-1)
-    ens.fit(Xtr,ytr)
-    pred=ens.predict(Xte)
-    acc=accuracy_score(yte,pred)
-    print(f'Validation accuracy: {acc:.4f}')
-    OUT.parent.mkdir(exist_ok=True)
-    joblib.dump({'model':ens,'labels':label_names,'feature_type':'24x24 RGB + stats + hist','accuracy':float(acc),'per_class':args.per_class},OUT)
-    (BASE/'data/disease/training_summary.json').write_text(json.dumps({'dataset':'PlantVillage','classes':len(label_names),'images_used':len(y),'per_class':args.per_class,'validation_accuracy':float(acc)},indent=2))
+    class_dirs = sorted(
+        folder for folder in DATASET_DIR.iterdir()
+        if folder.is_dir()
+    )
 
-if __name__=='__main__': main()
+    if not class_dirs:
+        raise SystemExit("No disease-class folders found.")
+
+    print(f"Found {len(class_dirs)} disease classes.")
+
+    selected_images = []
+    label_names = []
+
+    for folder in class_dirs:
+        images = [
+            path for path in folder.iterdir()
+            if path.is_file()
+            and path.suffix.lower() in IMAGE_EXTENSIONS
+        ]
+
+        if len(images) < 2:
+            print(f"Skipping {folder.name}: insufficient images.")
+            continue
+
+        rng.shuffle(images)
+        chosen = images[:args.per_class]
+
+        label = len(label_names)
+        label_names.append(folder.name)
+
+        for image_path in chosen:
+            selected_images.append((image_path, label))
+
+        print(
+            f"{folder.name}: selected {len(chosen)} "
+            f"of {len(images)} images"
+        )
+
+    if len(label_names) < 2:
+        raise SystemExit("At least two classes are required.")
+
+    rng.shuffle(selected_images)
+
+    X = []
+    y = []
+
+    print("\nExtracting image features...")
+
+    for index, (image_path, label) in enumerate(selected_images, 1):
+        try:
+            with Image.open(image_path) as img:
+                X.append(extract(img))
+                y.append(label)
+        except Exception as error:
+            print(f"Could not read {image_path.name}: {error}")
+
+        if index % 250 == 0:
+            print(f"Processed {index}/{len(selected_images)} images")
+
+    X = np.asarray(X, dtype=np.float32)
+    y = np.asarray(y, dtype=np.int32)
+
+    if len(X) == 0:
+        raise SystemExit("No usable images were loaded.")
+
+    unique, counts = np.unique(y, return_counts=True)
+
+    if len(unique) != len(label_names) or np.min(counts) < 2:
+        raise SystemExit("Some classes have too few readable images.")
+
+    print(f"\nTotal usable images: {len(X)}")
+    print(f"Total classes: {len(label_names)}")
+    print(f"Feature dimensions: {X.shape[1]}")
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X,
+        y,
+        test_size=0.20,
+        random_state=args.seed,
+        stratify=y
+    )
+
+    print("\nPreparing ensemble...")
+
+    estimators = [
+        (
+            "lr",
+            LogisticRegression(
+                max_iter=1200,
+                solver="lbfgs",
+                random_state=args.seed
+            )
+        ),
+        (
+            "rf",
+            RandomForestClassifier(
+                n_estimators=180,
+                n_jobs=-1,
+                random_state=args.seed
+            )
+        ),
+        (
+            "et",
+            ExtraTreesClassifier(
+                n_estimators=220,
+                n_jobs=-1,
+                random_state=args.seed
+            )
+        )
+    ]
+
+    ensemble = VotingClassifier(
+        estimators=estimators,
+        voting="soft",
+        n_jobs=1
+    )
+
+    print("Training started. Please wait...")
+    ensemble.fit(X_train, y_train)
+
+    print("\nEvaluating model...")
+
+    predictions = ensemble.predict(X_test)
+    accuracy = accuracy_score(y_test, predictions)
+
+    report_text = classification_report(
+        y_test,
+        predictions,
+        labels=np.arange(len(label_names)),
+        target_names=label_names,
+        zero_division=0
+    )
+
+    report_dict = classification_report(
+        y_test,
+        predictions,
+        labels=np.arange(len(label_names)),
+        target_names=label_names,
+        output_dict=True,
+        zero_division=0
+    )
+
+    print(f"\nValidation accuracy: {accuracy:.4f}")
+    print("\nClassification report:")
+    print(report_text)
+
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    SUMMARY.parent.mkdir(parents=True, exist_ok=True)
+
+    artifact = {
+        "model": ensemble,
+        "labels": label_names,
+        "feature_type": "24x24 RGB + stats + hist",
+        "accuracy": float(accuracy),
+        "per_class": args.per_class,
+        "images_used": len(X)
+    }
+
+    joblib.dump(artifact, OUT)
+
+    summary = {
+        "dataset": "PlantVillage",
+        "classes": len(label_names),
+        "labels": label_names,
+        "images_used": len(X),
+        "per_class_requested": args.per_class,
+        "validation_accuracy": float(accuracy),
+        "classification_report": report_dict,
+        "ensemble": "Soft Voting"
+    }
+
+    SUMMARY.write_text(
+        json.dumps(summary, indent=2),
+        encoding="utf-8"
+    )
+
+    print("\nTraining completed!")
+    print(f"Model saved: {OUT}")
+    print(f"Training report saved: {SUMMARY}")
+
+
+if __name__ == "__main__":
+    main()
